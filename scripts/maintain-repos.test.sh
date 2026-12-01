@@ -88,6 +88,11 @@ if [[ "${args[0]}" == "pr" && "${args[1]}" == "list" ]]; then
     i=$((i + 1))
   done
   key="$(printf '%s' "$repo" | tr '/' '_')"
+  # gh 2.103 documenta que --head não aceita "owner:branch" e devolve [].
+  if [[ "$head" == *:* || "$head" != "chore-renovate-central-config" ]]; then
+    printf '%s\n' '[]'
+    exit 0
+  fi
   if [[ "$state" == "closed" && -f "$MOCK_DIR/closed_$key" ]]; then
     printf '%s\n' '[{"number":41}]'
   elif [[ "$state" == "open" && -f "$MOCK_DIR/open_$key" ]]; then
@@ -116,6 +121,15 @@ if [[ "${args[0]}" == "pr" && "${args[1]}" == "create" ]]; then
   if [[ -z "$head" || "$head" == "$base" || "$head" != "chore-renovate-central-config" ]]; then
     echo "mock: pr create com head inseguro ($head -> $base)" >&2
     exit 97
+  fi
+  key="$(printf '%s' "$repo" | tr '/' '_')"
+  if [[ -f "$MOCK_DIR/already_$key" ]]; then
+    printf 'a pull request for branch "%s" into branch "%s" already exists:\nhttps://github.com/%s/pull/5\n' "$head" "$base" "$repo" >&2
+    exit 1
+  fi
+  if [[ -f "$MOCK_DIR/failcreate_$key" ]]; then
+    echo "mock: create recusado por outro motivo" >&2
+    exit 1
   fi
   printf '%s\n' "$head" >>"$MOCK_DIR/created-heads"
   touch "$MOCK_DIR/open_$(printf '%s' "$repo" | tr '/' '_')"
@@ -346,9 +360,67 @@ write_file_on "acme/open" "chore-renovate-central-config" "$desired"
 touch "$MOCK_DIR/branch_acme_open" "$MOCK_DIR/open_acme_open"
 bash "$SCRIPT" >"$CASE_DIR/out.txt"
 assert_log_safe "$MOCK_LOG"
+grep -q "Inventário: 1 PR(s) aberto(s), 1 branch(es) chore-renovate-central-config, 0 nesta hora UTC." "$CASE_DIR/out.txt"
 grep -q "PR #7 já está aberto" "$CASE_DIR/out.txt"
+if grep -E -- '--head [^[:space:]]+:' "$MOCK_LOG"; then
+  fail "consulta de PR usou owner:branch, que o gh ignora"
+fi
 if [[ -f "$MOCK_DIR/created-heads" ]]; then
   fail "PR aberto foi duplicado"
+fi
+if grep -q "pr create" "$MOCK_LOG"; then
+  fail "PR aberto não deveria chamar pr create"
+fi
+
+new_case "pr create que já existe não falha a execução"
+write_repos '[{"nameWithOwner":"acme/existing","defaultBranchRef":{"name":"main"}}]'
+write_file_on "acme/existing" "main" '{"extends":["elsewhere"]}'
+write_file_on "acme/existing" "chore-renovate-central-config" "$desired"
+touch "$MOCK_DIR/branch_acme_existing" "$MOCK_DIR/already_acme_existing"
+bash "$SCRIPT" >"$CASE_DIR/out.txt"
+assert_log_safe "$MOCK_LOG"
+grep -q "branch chore-renovate-central-config já tem o arquivo esperado." "$CASE_DIR/out.txt"
+grep -q "PR para chore-renovate-central-config já existe: https://github.com/acme/existing/pull/5" "$CASE_DIR/out.txt"
+grep -q "Manutenção concluída sem merge e sem escrita na branch padrão." "$CASE_DIR/out.txt"
+if [[ -f "$MOCK_DIR/created-heads" ]]; then
+  fail "PR que já existe foi contado como criado"
+fi
+
+new_case "PR descoberto no create entra no teto de abertos"
+write_repos '[
+  {"nameWithOwner":"acme/seen1","defaultBranchRef":{"name":"main"}},
+  {"nameWithOwner":"acme/seen2","defaultBranchRef":{"name":"main"}},
+  {"nameWithOwner":"acme/missed","defaultBranchRef":{"name":"main"}},
+  {"nameWithOwner":"acme/extra","defaultBranchRef":{"name":"main"}}
+]'
+write_file_on "acme/seen1" "main" "$desired"
+write_file_on "acme/seen2" "main" "$desired"
+touch "$MOCK_DIR/open_acme_seen1" "$MOCK_DIR/open_acme_seen2"
+write_file_on "acme/missed" "main" '{"extends":["elsewhere"]}'
+write_file_on "acme/missed" "chore-renovate-central-config" "$desired"
+touch "$MOCK_DIR/branch_acme_missed" "$MOCK_DIR/already_acme_missed"
+bash "$SCRIPT" >"$CASE_DIR/out.txt"
+assert_log_safe "$MOCK_LOG"
+grep -q "Inventário: 2 PR(s) aberto(s), 1 branch(es) chore-renovate-central-config, 0 nesta hora UTC." "$CASE_DIR/out.txt"
+grep -q "prConcurrentLimit 3 (abertos: 3)" "$CASE_DIR/out.txt"
+if [[ -f "$MOCK_DIR/created-heads" || -f "$MOCK_DIR/branch_acme_extra" ]]; then
+  fail "PR já existente não entrou no teto de abertos"
+fi
+
+new_case "outra falha de pr create continua falhando"
+write_repos '[{"nameWithOwner":"acme/boom","defaultBranchRef":{"name":"main"}}]'
+write_file_on "acme/boom" "main" '{"extends":["elsewhere"]}'
+write_file_on "acme/boom" "chore-renovate-central-config" "$desired"
+touch "$MOCK_DIR/branch_acme_boom" "$MOCK_DIR/failcreate_acme_boom"
+set +e
+bash "$SCRIPT" >"$CASE_DIR/out.txt" 2>"$CASE_DIR/err.txt"
+status=$?
+set -e
+[[ "$status" -ne 0 ]]
+assert_log_safe "$MOCK_LOG"
+grep -q "falha em acme/boom" "$CASE_DIR/err.txt"
+if grep -q "Manutenção concluída" "$CASE_DIR/out.txt"; then
+  fail "falha de criação não deveria concluir com sucesso"
 fi
 
 new_case "branch padrão igual à branch de trabalho falha sem escrever"

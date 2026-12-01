@@ -34,6 +34,22 @@ run_gh() {
   command gh "$@" </dev/null
 }
 
+# gh pr list --head filtra só pelo nome da branch. A forma owner:branch,
+# que o próprio gh 2.103 documenta como não suportada, devolve [] e fazia
+# o inventário ignorar um PR aberto antes de o pr create falhar.
+list_head_prs() {
+  local repo="$1"
+  local state="$2"
+  local default_branch="$3"
+  local fields="$4"
+  run_gh pr list \
+    --repo "$repo" \
+    --state "$state" \
+    --base "$default_branch" \
+    --head "$HEAD_BRANCH" \
+    --json "$fields"
+}
+
 DESIRED_JSON="$(cat <<EOF
 {
   "\$schema": "https://docs.renovatebot.com/renovate-schema.json",
@@ -155,7 +171,7 @@ pr_limit_reason() {
 inventory_repo() {
   local repo="$1"
   local default_branch="$2"
-  local owner json open_count hour_count
+  local json open_count hour_count
 
   repo_in_scope "$repo" "$default_branch" || return 0
 
@@ -163,8 +179,7 @@ inventory_repo() {
     FEATURE_BRANCHES=$((FEATURE_BRANCHES + 1))
   fi
 
-  owner="${repo%%/*}"
-  json="$(run_gh pr list --repo "$repo" --state open --base "$default_branch" --head "${owner}:${HEAD_BRANCH}" --json number,createdAt)" || return 1
+  json="$(list_head_prs "$repo" open "$default_branch" number,createdAt)" || return 1
   open_count="$(printf '%s' "$json" | jq -r 'length')" || return 1
   hour_count="$(printf '%s' "$json" | jq -r --arg hour "$HOUR_PREFIX" '[.[] | select((.createdAt // "") | startswith($hour))] | length')" || return 1
   OPEN_PRS=$((OPEN_PRS + open_count))
@@ -174,7 +189,7 @@ inventory_repo() {
 process_repo() {
   local repo="$1"
   local default_branch="$2"
-  local owner payload canon file_sha closed closed_json open_pr open_json
+  local payload canon file_sha closed closed_json open_pr open_json
 
   if [[ ! "$repo" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
     err "nome de repositório inesperado: ${repo}"
@@ -203,8 +218,7 @@ process_repo() {
     fi
   fi
 
-  owner="${repo%%/*}"
-  closed_json="$(run_gh pr list --repo "$repo" --state closed --base "$default_branch" --head "${owner}:${HEAD_BRANCH}" --json number)" || return 1
+  closed_json="$(list_head_prs "$repo" closed "$default_branch" number)" || return 1
   closed="$(printf '%s' "$closed_json" | jq -r '.[0].number // empty')" || return 1
   if [[ -n "$closed" ]]; then
     log "  PR #${closed} foi fechado sem merge. Não vou reabrir nem recriar a branch."
@@ -244,7 +258,7 @@ process_repo() {
     log "  branch ${HEAD_BRANCH} já tem o arquivo esperado."
   fi
 
-  open_json="$(run_gh pr list --repo "$repo" --state open --base "$default_branch" --head "${owner}:${HEAD_BRANCH}" --json number)" || return 1
+  open_json="$(list_head_prs "$repo" open "$default_branch" number)" || return 1
   open_pr="$(printf '%s' "$open_json" | jq -r '.[0].number // empty')" || return 1
   if [[ -n "$open_pr" ]]; then
     log "  PR #${open_pr} já está aberto."
@@ -256,12 +270,31 @@ process_repo() {
     return 0
   fi
 
-  run_gh pr create \
+  local create_err create_status=0 existing_url=""
+  # stdout do gh é a URL do PR novo; o erro "already exists" sai em stderr.
+  create_err="$(run_gh pr create \
     --repo "$repo" \
     --base "$default_branch" \
     --head "$HEAD_BRANCH" \
     --title "chore: apontar o Renovate para o preset central" \
-    --body-file "$BODY_FILE" >/dev/null || return 1
+    --body-file "$BODY_FILE" 2>&1 >/dev/null)" || create_status=$?
+  if [[ "$create_status" -ne 0 ]]; then
+    if printf '%s\n' "$create_err" | grep -q 'already exists'; then
+      if [[ "$create_err" =~ https://github.com/[^[:space:]]+/pull/[0-9]+ ]]; then
+        existing_url="${BASH_REMATCH[0]}"
+        log "  PR para ${HEAD_BRANCH} já existe: ${existing_url}. Não vou duplicar."
+      else
+        log "  PR para ${HEAD_BRANCH} já existe. Não vou duplicar."
+      fi
+      # A lista não viu este PR. Conta no teto de abertos para o restante da execução.
+      OPEN_PRS=$((OPEN_PRS + 1))
+      return 0
+    fi
+    if [[ -n "$create_err" ]]; then
+      printf '%s\n' "$create_err" >&2
+    fi
+    return 1
+  fi
   OPEN_PRS=$((OPEN_PRS + 1))
   CREATED_THIS_RUN=$((CREATED_THIS_RUN + 1))
   log "  PR aberto contra ${default_branch}."
