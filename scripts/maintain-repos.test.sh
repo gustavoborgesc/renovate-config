@@ -295,8 +295,30 @@ jq -e '
   and .lockFileMaintenance.automerge == false
   and ([.packageRules[] | select(.groupName == "dependências não-major") | .matchUpdateTypes] == [["minor", "patch"]])
   and ([.packageRules[] | select(.dependencyDashboardApproval == true) | .matchUpdateTypes] == [["major"]])
-  and ([.packageRules[] | select(.enabled == false) | .matchDepTypes] == [["pnpm.overrides", "overrides", "resolutions"]])
-' "$ROOT/default.json" >/dev/null || fail "preset não tem os limites, o grupo, o schedule ou o bloqueio de overrides"
+  and ([.packageRules[] | select(.enabled == false and .matchDepTypes == ["pnpm.overrides", "overrides", "resolutions"])] | length == 1)
+  and (
+    [
+      .packageRules
+      | to_entries[]
+      | select(.value.groupName == "dependências não-major")
+      | .key
+    ] as $grupos
+    | [
+      .packageRules
+      | to_entries[]
+      | select(
+          .value.enabled == false
+          and .value.matchManagers == ["npm"]
+          and .value.matchDepTypes == ["engines"]
+          and .value.matchPackageNames == ["node"]
+        )
+      | .key
+    ] as $engines
+    | ($grupos | length) == 1
+    and ($engines | length) == 1
+    and $engines[0] > $grupos[0]
+  )
+' "$ROOT/default.json" >/dev/null || fail "preset não tem os limites, o grupo, o schedule, o bloqueio de overrides ou o bloqueio de engines.node"
 
 if ! grep -q 'PR_CONCURRENT_LIMIT=3' "$SCRIPT" \
   || ! grep -q 'PR_HOURLY_LIMIT=2' "$SCRIPT" \

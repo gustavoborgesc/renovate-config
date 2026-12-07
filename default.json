@@ -89,6 +89,13 @@
       "groupSlug": "dependencias-nao-major"
     },
     {
+      "description": "engines.node no package.json não é atualizado. Com rangeStrategy bump, o Renovate troca 26.x ou 26.13.1 por 26.14.0 dentro do PR agrupado de dependências não-major. A Vercel usa o Node 26.13.1, o yarn 1 recusa o install e o preview falha (give-yourself-movement #28 e #29, devquiz-base #45). Quem define a versão do Node é a Vercel. A regra casa só o manager npm, o depType engines e o pacote node, então packageManager, engines.npm e .nvmrc ficam de fora. Fica depois do agrupamento para o enabled false prevalecer.",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["engines"],
+      "matchPackageNames": ["node"],
+      "enabled": false
+    },
+    {
       "description": "Major fica de fora do grupo não-major e só abre depois de aprovação no Dependency Dashboard.",
       "matchUpdateTypes": ["major"],
       "dependencyDashboardApproval": true,
